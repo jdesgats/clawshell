@@ -38,6 +38,7 @@ impl EmailImapProviderPreset {
 struct DetectedKeys {
     anthropic: Option<String>,
     openai: Option<String>,
+    openrouter: Option<String>,
 }
 
 impl DetectedKeys {
@@ -45,6 +46,7 @@ impl DetectedKeys {
     fn for_provider(&self, provider: &str) -> Option<&str> {
         match provider {
             "anthropic" => self.anthropic.as_deref(),
+            "openrouter" => self.openrouter.as_deref(),
             "openai" => self.openai.as_deref(),
             _ => None,
         }
@@ -70,11 +72,13 @@ fn detect_openclaw_api_keys_with_home(home: Option<&str>) -> DetectedKeys {
             Err(_) => DetectedKeys {
                 anthropic: std::env::var("ANTHROPIC_API_KEY").ok(),
                 openai: std::env::var("OPENAI_API_KEY").ok(),
+                openrouter: std::env::var("OPENROUTER_API_KEY").ok(),
             },
         },
         None => DetectedKeys {
             anthropic: std::env::var("ANTHROPIC_API_KEY").ok(),
             openai: std::env::var("OPENAI_API_KEY").ok(),
+            openrouter: std::env::var("OPENROUTER_API_KEY").ok(),
         },
     }
 }
@@ -91,6 +95,7 @@ fn detect_openclaw_api_keys_vfs(home: &VfsPath) -> DetectedKeys {
             // Fall back to env vars only
             keys.anthropic = std::env::var("ANTHROPIC_API_KEY").ok();
             keys.openai = std::env::var("OPENAI_API_KEY").ok();
+            keys.openrouter = std::env::var("OPENROUTER_API_KEY").ok();
             return keys;
         }
     };
@@ -99,7 +104,7 @@ fn detect_openclaw_api_keys_vfs(home: &VfsPath) -> DetectedKeys {
     try_auth_profiles_vfs(&state_dir, &mut keys);
 
     // Strategy 2: .env file
-    if keys.anthropic.is_none() || keys.openai.is_none() {
+    if keys.anthropic.is_none() || keys.openai.is_none() || keys.openrouter.is_none() {
         try_dot_env_vfs(&state_dir, &mut keys);
     }
 
@@ -109,6 +114,9 @@ fn detect_openclaw_api_keys_vfs(home: &VfsPath) -> DetectedKeys {
     }
     if keys.openai.is_none() {
         keys.openai = std::env::var("OPENAI_API_KEY").ok();
+    }
+    if keys.openrouter.is_none() {
+        keys.openrouter = std::env::var("OPENROUTER_API_KEY").ok();
     }
 
     keys
@@ -164,8 +172,17 @@ fn try_auth_profiles_vfs(state_dir: &VfsPath, keys: &mut DetectedKeys) {
             {
                 keys.openai = Some(key.to_string());
             }
+            if keys.openrouter.is_none()
+                && let Some(key) = profiles
+                    .get("openrouter:default")
+                    .and_then(|p| p.get("key"))
+                    .and_then(|k| k.as_str())
+                && !key.is_empty()
+            {
+                keys.openrouter = Some(key.to_string());
+            }
         }
-        if keys.anthropic.is_some() && keys.openai.is_some() {
+        if keys.anthropic.is_some() && keys.openai.is_some() && keys.openrouter.is_some() {
             break;
         }
     }
@@ -201,6 +218,8 @@ fn parse_dot_env_content(content: &str, keys: &mut DetectedKeys) {
                 keys.anthropic = Some(v.to_string());
             } else if k == "OPENAI_API_KEY" && keys.openai.is_none() {
                 keys.openai = Some(v.to_string());
+            } else if k == "OPENROUTER_API_KEY" && keys.openrouter.is_none() {
+                keys.openrouter = Some(v.to_string());
             }
         }
     }
@@ -560,14 +579,15 @@ pub fn collect_onboard_config_tui() -> Result<OnboardConfig, Box<dyn std::error:
     tui::print_section("API Configuration");
 
     // Provider selection — if existing, reorder so the existing choice is first
-    let provider_options = if existing.provider.as_deref() == Some("anthropic") {
-        vec!["Anthropic", "OpenAI"]
-    } else {
-        vec!["OpenAI", "Anthropic"]
+    let provider_options = match existing.provider.as_deref() {
+        Some("anthropic") => vec!["Anthropic", "OpenAI", "OpenRouter"],
+        Some("openrouter") => vec!["OpenRouter", "OpenAI", "Anthropic"],
+        _ => vec!["OpenAI", "OpenRouter", "Anthropic"],
     };
     let provider_choice = tui::prompt_select("Select a model provider", provider_options)?;
     let provider = match provider_choice {
         "Anthropic" => "anthropic".to_string(),
+        "OpenRouter" => "openrouter".to_string(),
         _ => "openai".to_string(),
     };
 
@@ -575,10 +595,11 @@ pub fn collect_onboard_config_tui() -> Result<OnboardConfig, Box<dyn std::error:
     let default_model = existing
         .model
         .as_deref()
-        .unwrap_or(if provider == "anthropic" {
-            "claude-sonnet-4-5-20250929"
-        } else {
-            "gpt-5.2-chat-latest"
+        .unwrap_or(match provider.as_str() {
+            "anthropic" => "claude-sonnet-4-5-20250929",
+            "openai" => "gpt-5.2-chat-latest",
+            "openrouter" => "openrouter/auto",
+            _ => unreachable!(),
         });
     let model = tui::prompt_text("Enter the model name", Some(default_model))?;
 
@@ -963,6 +984,7 @@ port = {port}
 
 [upstream]
 openai_base_url = "https://api.openai.com"
+openrouter_base_url = "https://openrouter.ai/api"
 anthropic_base_url = "https://api.anthropic.com"
 
 [[keys]]
@@ -2084,9 +2106,11 @@ mod tests {
         let keys = DetectedKeys {
             anthropic: Some("ant-key".to_string()),
             openai: Some("oai-key".to_string()),
+            openrouter: Some("or-key".to_string()),
         };
         assert_eq!(keys.for_provider("anthropic"), Some("ant-key"));
         assert_eq!(keys.for_provider("openai"), Some("oai-key"));
+        assert_eq!(keys.for_provider("openrouter"), Some("or-key"));
         assert_eq!(keys.for_provider("other"), None);
 
         let empty = DetectedKeys::default();
